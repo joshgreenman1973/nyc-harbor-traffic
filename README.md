@@ -25,7 +25,7 @@ python3 -m venv .venv && .venv/bin/pip install zstandard pandas pyarrow requests
 
 ## Live feeds
 
-No API keys. `app.js` polls Open Waters every 20 seconds. `worker/` is a small Cloudflare Worker that
+No API keys. `app.js` polls Open Waters once a minute (its harbor positions arrive in batches about five minutes apart) and the ferry feed every 20 seconds. `worker/` is a small Cloudflare Worker that
 turns NYC Ferry's binary feed into JSON at `/ferries` (deploy: `cd worker && npx wrangler deploy`).
 
 aisstream.io, the original source, shuts down on Dec. 31, 2026. AISHub, which supplies nearly all of Open

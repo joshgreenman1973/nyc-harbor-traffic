@@ -9,6 +9,7 @@ const AIS_URL = "https://ais.openwaters.io/v1/vessels?bbox=40.45,-74.28,40.92,-7
 // NYC Ferry's official feed, turned into JSON by worker/ (no key).
 const FERRY_URL = "https://nyc-harbor-ais-relay.josh-greenman.workers.dev/ferries";
 const LIVE_POLL_MS = 20000;
+const AIS_EVERY = 3;   // ship positions arrive in batches minutes apart, so ask on every third poll
 // AISHub, which supplies nearly all ship positions here, leaves Open Waters on Jan. 1,
 // 2027. When fewer than this many ferries and passenger boats arrive by AIS, the
 // ferry feed fills in, and the page says so.
@@ -351,7 +352,7 @@ function setMode(m) {
   else if (m === "day") {
     ensureDay().then(() => { if (dayData) { dayTime = dayData.tMin; setDayNote(); updateDayClock(); updateCounts(); renderStatic(); } });
   }
-  else if (m === "live") { connectLive(); showToast("Each vessel leaves a fading wake the longer you watch."); }
+  else if (m === "live") { connectLive(); showToast("Ship positions arrive in batches about every five minutes. Leave this open and wakes build up behind them."); }
 }
 function showToast(msg, ms = 11000) {
   const el = $("toast"); el.textContent = msg; el.classList.add("show");
@@ -406,7 +407,7 @@ function connectLive() {
   $("live-count").textContent = "connecting…";
   if (!liveStart) liveStart = Date.now();
   if (liveTimer) clearInterval(liveTimer);
-  let busy = false;
+  let busy = false, polls = 0;
   const timer = liveTimer = setInterval(poll, LIVE_POLL_MS);
   poll();
   async function poll() {
@@ -414,9 +415,9 @@ function connectLive() {
     busy = true;
     try {
       await loadVessels();
-      const [ais, ferry] = await Promise.allSettled([getJSON(AIS_URL), getJSON(FERRY_URL)]);
+      const [ais, ferry] = await Promise.allSettled([polls++ % AIS_EVERY ? null : getJSON(AIS_URL), getJSON(FERRY_URL)]);
       if (timer !== liveTimer) return;   // left Live, or reopened it, while waiting
-      if (ais.status === "fulfilled") addShips(ais.value); else console.warn("ship feed:", ais.reason);
+      if (ais.status === "fulfilled") { if (ais.value) addShips(ais.value); } else console.warn("ship feed:", ais.reason);
       if (ferry.status === "rejected") console.warn("ferry feed:", ferry.reason);
       const now = Date.now() / 1000, fresh = (v) => now - (v.last || 0) < 900;
       const aisNow = [...live.values()].filter((v) => !v.ferry && fresh(v));
