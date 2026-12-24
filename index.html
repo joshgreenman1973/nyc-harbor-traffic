@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
 <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
-<link href="style.css" rel="stylesheet" />
+<link href="style.css?v=2" rel="stylesheet" />
 </head>
 <body>
 <div id="map"></div>
@@ -87,11 +87,11 @@
   <div class="row">
     <span id="aiscaveat">Shows vessels broadcasting AIS only — many small and recreational craft (sailboats, small powerboats) carry no transponder, so they're undercounted.</span>
   </div>
+  <div class="row" id="livecredit-row" style="display:none">
+    <span id="livecredit">Live ships: <a href="https://openwaters.io/ais/" target="_blank" rel="noopener">Open Waters AIS</a> and <a href="https://www.aishub.net" target="_blank" rel="noopener">AISHub contributors</a> · Ferries: <a href="https://www.ferry.nyc/" target="_blank" rel="noopener">NYC Ferry</a></span>
+  </div>
   <div class="row" id="liveoutage-row" style="display:none">
-    <span id="liveoutage">Why this is empty: the live view depends on a free public feed of automatic identification system (AIS) broadcasts from
-      <a href="https://aisstream.io" target="_blank" rel="noopener">aisstream.io</a>. That feed has stopped sending data to every site that uses it, so there are no positions to draw here until it comes back.
-      The "A day" and "Year" views are unaffected — they run on the National Oceanic and Atmospheric Administration archive, not the live feed.
-      <a href="https://github.com/aisstream/issues/issues" target="_blank" rel="noopener">Current feed status →</a></span>
+    <span id="liveoutage"></span>
   </div>
 </div>
 
@@ -106,6 +106,6 @@
 
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <script src="https://unpkg.com/deck.gl@9.0.36/dist.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

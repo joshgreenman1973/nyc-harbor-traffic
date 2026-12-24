@@ -48,9 +48,15 @@ about two hours, building a moving picture of recent harbor traffic as you watch
   <li><strong>Historical:</strong> <a href="https://marinecadastre.gov/accessais/">NOAA Marine Cadastre AIS</a>
     — daily nationwide AIS (Automatic Identification System) broadcasts, sampled to one position
     per minute. We use the 2025 daily files (<code>ais-2025-MM-DD.csv.zst</code>).</li>
-  <li><strong>Live:</strong> <a href="https://aisstream.io/">AISStream.io</a> — a free real-time
-    AIS WebSocket feed, subscribed to the harbor bounding box. The API key is held server-side in a
-    Cloudflare Worker and is never exposed in this page.</li>
+  <li><strong>Live ships:</strong> <a href="https://openwaters.io/ais/">Open Waters AIS</a>, a free, open
+    network that serves non-commercial projects, requested every 20 seconds for the harbor box. When this was written,
+    on Dec. 24, 2026, nearly all of its ship positions here came from
+    <a href="https://www.aishub.net">AISHub contributors</a>, whose data leaves Open Waters on Jan. 1, 2027.
+    Until December 2026 this view used aisstream.io, which shuts down on Dec. 31, 2026.</li>
+  <li><strong>Live ferries:</strong> <a href="https://www.ferry.nyc/developer-tools/">NYC Ferry</a>'s own real-time
+    position feed. It fills in when fewer than 10 ferries and passenger vessels have reported by AIS in the past
+    15 minutes. A ferry within about 300 meters of a passenger vessel already on the map is left out, so the same
+    boat isn't drawn twice.</li>
   <li><strong>Basemap:</strong> <a href="https://carto.com/">CARTO</a> dark matter; rendering with
     <a href="https://maplibre.org/">MapLibre GL</a> + <a href="https://deck.gl/">deck.gl</a>.</li>
 </ul>
@@ -102,8 +108,9 @@ trails and live dots):</p>
     anchorages) can glow as brightly as the busiest moving lanes.</li>
   <li>Live view shows only vessels currently broadcasting within the box while the feed is connected;
     it is not an official navigation source.</li>
-  <li>The live view uses a single free AIS feed (AISStream), so it shows fewer vessels than commercial
-    services such as MarineTraffic that combine many terrestrial and satellite receivers.</li>
+  <li>The live view shows fewer vessels than commercial services such as MarineTraffic, which combine many
+    terrestrial and satellite receivers. When only the ferry feed is arriving, large ships, tugs and the
+    Staten Island Ferry are in the harbor but missing from this view. The page says when that is the case.</li>
 </ul>
 
 <p class="dim" style="margin-top:30px">Built with public data. Not for navigation.</p>

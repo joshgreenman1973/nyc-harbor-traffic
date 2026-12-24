@@ -6,8 +6,8 @@ drawn over the working **NOAA nautical chart**.
 - **Year** — a density heatmap of a full real year (2025) of NOAA Marine Cadastre AIS data,
   showing where traffic concentrates; filterable by vessel type, with counts.
 - **A day** — the most recent complete day, as a scrubbable animation or a whole-day map.
-- **Live** — true real-time positions from [AISStream.io](https://aisstream.io), relayed
-  through a Cloudflare Worker that keeps the API key secret; vessels leave fading radar wakes.
+- **Live** — ship positions from [Open Waters AIS](https://openwaters.io/ais/), read straight from
+  the browser, with NYC Ferry's own feed filling in when few ships are reporting.
 
 Built with [MapLibre GL](https://maplibre.org/) + [deck.gl](https://deck.gl/) over the
 NOAA ENC Maritime Chart Service. See [methodology.html](methodology.html) for data sources,
@@ -23,25 +23,20 @@ python3 -m venv .venv && .venv/bin/pip install zstandard pandas pyarrow requests
 .venv/bin/python pipeline/build_day.py         # latest complete day -> data/web/day.json
 ```
 
-## Live relay (Cloudflare Worker)
+## Live feeds
 
-```bash
-cd worker
-npx wrangler secret put AISSTREAM_KEY   # paste your free aisstream.io key
-npx wrangler deploy
-```
+No API keys. `app.js` polls Open Waters every 20 seconds. `worker/` is a small Cloudflare Worker that
+turns NYC Ferry's binary feed into JSON at `/ferries` (deploy: `cd worker && npx wrangler deploy`).
 
-The relay passes AISStream's own error messages (such as a rejected key) to the page
-and the recorder, so a bad key no longer looks the same as an outage.
+aisstream.io, the original source, shuts down on Dec. 31, 2026. AISHub, which supplies nearly all of Open
+Waters' harbor positions, leaves it on Jan. 1, 2027. On Dec. 24, 2026, Open Waters' volunteer receivers
+heard only buoys inside the harbor box, so expect ferries only from January until a receiver covers the
+harbor. Any new Open Waters receiver near the harbor shows up here with no code change.
 
-## Recorder (rolling recent history)
+## Recorder (paused)
 
-`recorder/loop.mjs` runs as one long GitHub Actions job (`.github/workflows/record.yml`).
-Every 15 minutes it listens to the relay for 30 seconds and appends the vessels it saw to
-`data/recent/YYYY-MM-DD.jsonl` on the **`data` branch** (not main: every push to main
-rebuilds Pages, and the site doesn't read these files). An empty snapshot is never
-recorded, since New York Harbor is never empty. Before GitHub's 6-hour job limit the
-loop dispatches its own successor; the hourly cron is only a backstop, because from
-Oct. 1, 2026 GitHub started only about five of the old 15-minute cron runs a day.
+`recorder/loop.mjs` logged vessels from the old relay to the `data` branch every 15 minutes. It is paused
+(the workflow is disabled) because its source is closing and AISHub's terms bar republishing positions.
+The site never read those files.
 
 *Not for navigation.* Chart: NOAA ENC®. Tracks: AIS.

@@ -1,15 +1,18 @@
 /* Harbor Motion — New York Harbor boat traffic on the working NOAA nautical chart.
    Year  — a static density map of a full year (2025): every transit, by type, filterable, counted.
    A day — the most recent complete day: animate the crossings, or see the whole day at once.
-   Live  — true real-time positions via AISStream, relayed by a Cloudflare Worker. */
+   Live  — positions from Open Waters AIS, with NYC Ferry's own feed as the fallback. */
 
 // ---- Config -------------------------------------------------------------
-const RELAY_URL = "wss://nyc-harbor-ais-relay.josh-greenman.workers.dev";
-// When the upstream AIS feed fails, the relay socket often stays open and simply
-// goes quiet -- no error, no close. New York Harbor is never empty, so a long
-// silence means a broken feed, not still water, and the readout has to say so
-// rather than reporting a confident "0 vessels now."
-const LIVE_STALE_MS = 90000;
+// Ship positions: Open Waters' public API, read straight from the browser (no key).
+const AIS_URL = "https://ais.openwaters.io/v1/vessels?bbox=40.45,-74.28,40.92,-73.70&max_age=15m";
+// NYC Ferry's official feed, turned into JSON by worker/ (no key).
+const FERRY_URL = "https://nyc-harbor-ais-relay.josh-greenman.workers.dev/ferries";
+const LIVE_POLL_MS = 20000;
+// AISHub, which supplies nearly all ship positions here, leaves Open Waters on Jan. 1,
+// 2027. When fewer than this many ferries and passenger boats arrive by AIS, the
+// ferry feed fills in, and the page says so.
+const MIN_AIS_PASSENGER = 10;
 const DATA = "data/web/";
 const ENC_WMS = "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/WMSServer";
 const ENC_TILES = ENC_WMS +
@@ -42,7 +45,7 @@ const active = new Set();
 let mode = "";   // set by setMode() once data is ready; 'A day' is the default
 let playing = true, dayStatic = false, dayTime = 0, lastFrame = 0;
 let dayLoopSec = 60;   // seconds to play one full day (set by the speed control)
-let ws = null, liveStart = 0, vessels = null, liveTimer = null;
+let liveStart = 0, vessels = null, liveTimer = null;
 const live = new Map();
 const RADAR_WINDOW = 2 * 3600;   // seconds of wake to keep (fading radar echo)
 async function loadVessels() {   // MMSI -> [catIdx, name] from the 2025 archive
@@ -334,95 +337,118 @@ function setMode(m) {
   // Leaving live hides the outage note immediately; the live poll re-shows it
   // if the feed is still silent.
   if (m !== "live") vis($("liveoutage-row"), false);
+  vis($("livecredit-row"), m === "live");
   vis($("daytoggle"), m === "day");
   vis($("speed"), m === "day" && !dayStatic);
   vis($("play"), m === "day" && !dayStatic);
   vis($("tl-wrap"), m === "day" && !dayStatic);
   // soft fade so switching modes isn't an abrupt swap
   const p = $("panel"); p.style.opacity = "0.35"; setTimeout(() => { p.style.opacity = "1"; }, 170);
-  if (ws && m !== "live") { ws.close(); ws = null; }
+  if (m !== "live" && liveTimer) { clearInterval(liveTimer); liveTimer = null; }
   updateCounts();
   overlay.setProps({ layers: [] });
   if (m === "year") { setYearLabel(); renderStatic(); }
   else if (m === "day") {
     ensureDay().then(() => { if (dayData) { dayTime = dayData.tMin; setDayNote(); updateDayClock(); updateCounts(); renderStatic(); } });
   }
-  else if (m === "live") { connectLive(); showToast("Live view fills in over a minute as vessels' transponders report."); }
+  else if (m === "live") { connectLive(); showToast("Each vessel leaves a fading wake the longer you watch."); }
 }
 function showToast(msg, ms = 11000) {
   const el = $("toast"); el.textContent = msg; el.classList.add("show");
   clearTimeout(showToast._t); showToast._t = setTimeout(() => el.classList.remove("show"), ms);
 }
 
-// ---- Live websocket -----------------------------------------------------
+// ---- Live positions -----------------------------------------------------
+async function getJSON(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(15000), cache: "no-store" });
+  if (!r.ok) throw new Error(`${new URL(url).host}: HTTP ${r.status}`);
+  return r.json();
+}
+function moveTo(v, lon, lat, t) {
+  if (v.last && t <= v.last) return;   // the same report again, or an older one
+  v.lon = lon; v.lat = lat; v.last = t;
+  v.trail.push([lon, lat, t]);
+}
+function addShips(geo) {
+  let n = 0;
+  for (const f of geo.features || []) {
+    const p = f.properties || {};
+    if (p.kind !== "vessel" || !f.geometry) continue;   // skip buoys and shore stations
+    const t = Date.parse(p.seen) / 1000, [lon, lat] = f.geometry.coordinates;
+    if (!t) continue;
+    let v = live.get(p.mmsi);
+    if (!v) { v = { cat: "other", name: "", trail: [], __mmsi: p.mmsi }; live.set(p.mmsi, v); }
+    const known = vessels && vessels[p.mmsi];   // 2025 archive fills blanks in the live report
+    v.cat = p.type ? categoryFor(p.type) : (known && CATS()[known[0]]) || "other";
+    v.name = p.name || (known && known[1]) || v.name;
+    v.sog = p.sog; v.cog = p.cog; v.nav = p.nav_status;
+    v.dest = p.destination; v.length = p.length; v.width = p.beam; v.draught = p.draught;
+    moveTo(v, lon, lat, t);
+    n++;
+  }
+  return n;
+}
+function addFerries(feed) {
+  const now = Date.now() / 1000;
+  const others = [...live.values()].filter((v) => !v.ferry && v.cat === "passenger" && now - v.last < 300);
+  for (const b of feed.boats || []) {
+    if (!b.t) continue;
+    // The same boat may also be reporting by AIS: skip it if one is within ~300 m.
+    if (others.some((v) => Math.hypot((v.lon - b.lon) * 84300, (v.lat - b.lat) * 111200) < 300)) continue;
+    const key = "ferry-" + b.id;
+    let v = live.get(key);
+    if (!v) { v = { cat: "passenger", ferry: true, name: `NYC Ferry ${b.hull}`.trim(), trail: [] }; live.set(key, v); }
+    v.sog = b.kn;
+    moveTo(v, b.lon, b.lat, b.t);
+  }
+}
 function connectLive() {
   $("live-count").textContent = "connecting…";
   if (!liveStart) liveStart = Date.now();
-  loadVessels();
-  // Every switch into Live calls this, so drop the previous ticker first --
-  // otherwise they stack up and each one keeps writing the readout from its own
-  // stale closure, and the last writer wins at random.
-  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
-  try { ws = new WebSocket(RELAY_URL); } catch (e) { $("live-count").textContent = "live unavailable"; return; }
-  // liveStart is when the session began (shown as "tracking since"); connStart
-  // is this connection's own clock, so reopening Live gets a fresh grace period
-  // instead of inheriting a long-stale baseline and flashing "unavailable".
-  const connStart = Date.now();
-  let liveMsgs = 0, lastMsgAt = 0, relayError = "";
-  ws.onmessage = (ev) => {
-    let msg; try { msg = JSON.parse(ev.data); } catch { return; }
-    // The relay forwards AISStream's own error (e.g. a rejected key) as {type: "error"}.
-    if (msg.type === "error") { relayError = msg.message || "unknown error"; return; }
-    liveMsgs++; lastMsgAt = Date.now();
-    const t = Date.now() / 1000;
-    let v = live.get(msg.mmsi);
-    if (!v) { v = { cat: "other", name: "", trail: [], __mmsi: msg.mmsi }; live.set(msg.mmsi, v); }
-    // fill type/name instantly from the 2025 archive until AIS static data arrives
-    if (vessels && (v.cat === "other" || !v.name)) {
-      const lk = vessels[msg.mmsi];
-      if (lk) { if (v.cat === "other") v.cat = CATS()[lk[0]] || "other"; if (!v.name) v.name = lk[1] || ""; }
-    }
-    if (msg.type === "pos") {
-      v.lon = msg.lon; v.lat = msg.lat; v.hdg = msg.hdg; v.sog = msg.sog; v.cog = msg.cog; v.nav = msg.nav;
-      if (msg.name) v.name = msg.name;
-      v.trail.push([msg.lon, msg.lat, t]);
-      const cut = t - RADAR_WINDOW;
-      while (v.trail.length && v.trail[0][2] < cut) v.trail.shift();
-      v.last = t;
-    } else if (msg.type === "static") {
-      if (msg.name) v.name = msg.name;
-      v.cat = categoryFor(msg.shipType);
-      v.dest = msg.dest; v.callsign = msg.callsign; v.imo = msg.imo;
-      v.length = msg.length; v.width = msg.width; v.draught = msg.draught;
-    }
-  };
-  ws.onclose = () => { if (mode === "live") $("live-count").textContent = "disconnected"; };
-  ws.onerror = () => { $("live-count").textContent = "live unavailable"; };
-  liveTimer = setInterval(() => {
-    if (mode !== "live") return;
-    const now = Date.now() / 1000, cut = now - RADAR_WINDOW;
-    let activeNow = 0;
-    for (const [k, v] of live) {
-      while (v.trail.length && v.trail[0][2] < cut) v.trail.shift();
-      if (v.trail.length === 0 && now - (v.last || 0) > RADAR_WINDOW) { live.delete(k); continue; }
-      if (now - (v.last || 0) < 900) activeNow++;
-    }
-    const since = new Date(liveStart).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" });
-    const stale = relayError || Date.now() - (lastMsgAt || connStart) > LIVE_STALE_MS;
-    if (relayError) {
-      $("live-count").textContent = `live feed unavailable — the AIS source reports: ${relayError}`;
-    } else if (stale) {
-      $("live-count").textContent = liveMsgs
-        ? "live feed stalled — no vessel reports coming through"
-        : "live feed unavailable — no data from the AIS relay";
-    } else {
-      $("live-count").textContent = `${activeNow} vessels now · tracking since ${since}`;
-    }
-    // The explainer clears itself the moment reports resume, so it can never
-    // outlive the outage it describes.
-    $("liveoutage-row").style.display = stale ? "" : "none";
-    updateCounts();   // keep per-type counts live & consistent with Year/Day
-  }, 2000);
+  if (liveTimer) clearInterval(liveTimer);
+  let busy = false;
+  const timer = liveTimer = setInterval(poll, LIVE_POLL_MS);
+  poll();
+  async function poll() {
+    if (busy) return;
+    busy = true;
+    try {
+      await loadVessels();
+      const [ais, ferry] = await Promise.allSettled([getJSON(AIS_URL), getJSON(FERRY_URL)]);
+      if (timer !== liveTimer) return;   // left Live, or reopened it, while waiting
+      if (ais.status === "fulfilled") addShips(ais.value); else console.warn("ship feed:", ais.reason);
+      if (ferry.status === "rejected") console.warn("ferry feed:", ferry.reason);
+      const now = Date.now() / 1000, fresh = (v) => now - (v.last || 0) < 900;
+      const aisNow = [...live.values()].filter((v) => !v.ferry && fresh(v));
+      if (aisNow.filter((v) => v.cat === "passenger").length >= MIN_AIS_PASSENGER) {
+        for (const [k, v] of live) if (v.ferry) live.delete(k);
+      } else if (ferry.status === "fulfilled") addFerries(ferry.value);
+      const cut = now - RADAR_WINDOW;
+      for (const [k, v] of live) {
+        while (v.trail.length && v.trail[0][2] < cut) v.trail.shift();
+        if (!v.trail.length) live.delete(k);
+      }
+      showLiveStatus(aisNow.length, [...live.values()].filter((v) => v.ferry && fresh(v)).length);
+      updateCounts();
+    } finally { busy = false; }
+  }
+}
+function showLiveStatus(ships, ferries) {
+  const since = new Date(liveStart).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: "America/New_York" });
+  const total = ships + ferries, count = $("live-count");
+  // New York Harbor is never empty, so zero means the feeds are down, not still water.
+  if (!total) count.textContent = "live feeds unavailable right now";
+  else if (!ships) count.textContent = `${ferries} NYC Ferry boat${ferries === 1 ? "" : "s"} now · tracking since ${since}`;
+  else count.textContent = `${total} vessel${total === 1 ? "" : "s"} now · tracking since ${since}`;
+  const closed = Date.now() >= Date.parse("2027-01-01T05:00:00Z");
+  const archive = "The “A day” and “Year” views draw on the National Oceanic and Atmospheric Administration archive and aren’t affected.";
+  let note = "";
+  if (!total) note = `No position reports are arriving. This view retries every ${LIVE_POLL_MS / 1000} seconds. ${archive}`;
+  else if (ferries) note = (closed
+    ? "Mostly NYC Ferry boats for now. The free networks that tracked every large ship here stopped sharing positions publicly at the end of 2026. "
+    : "Few ship reports are arriving, so NYC Ferry’s own feed is filling in. ") + archive;
+  $("liveoutage").textContent = note;
+  $("liveoutage-row").style.display = note ? "" : "none";
 }
 
 // ---- Hover tooltip ------------------------------------------------------
@@ -444,7 +470,7 @@ overlay.setProps({
       if (mv.length) L.push(`<div class="meta">${mv.join(" · ")}</div>`);
       if (v.dest) L.push(`<div class="meta">→ ${v.dest}</div>`);
       if (v.length) L.push(`<div class="meta">${v.length}×${v.width} m${v.draught ? " · " + v.draught + " m draught" : ""}</div>`);
-      L.push(`<div class="meta">seen ${ago(v.last)} · MMSI ${info.object.__mmsi || ""}</div>`);
+      L.push(`<div class="meta">seen ${ago(v.last)} · ${v.ferry ? "NYC Ferry feed" : `MMSI ${v.__mmsi || ""}`}</div>`);
       setTooltip(info.x, info.y, L.join(""));
     } else setTooltip(0, 0, null);
   },

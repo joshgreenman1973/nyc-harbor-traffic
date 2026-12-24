@@ -1,105 +1,75 @@
-// Cloudflare Worker: live AIS relay for the NYC harbor.
+// Cloudflare Worker: NYC Ferry's live boat positions as JSON.
 //
-// The browser opens a WebSocket to this Worker. The Worker holds the AISStream
-// API key as a secret (never exposed to the client), opens an upstream
-// WebSocket to AISStream, subscribes to the harbor bounding box, and relays
-// PositionReport / ShipStaticData messages back to the browser.
+// NYC Ferry publishes a public GTFS-realtime feed, but in a binary format and without
+// the header a browser needs to read it from another site. This Worker fetches it,
+// decodes the few fields the map uses and returns JSON. No API key is involved.
+//
+// Until December 2026 this Worker relayed aisstream.io, which shuts down on
+// Dec. 31, 2026. Ship positions now go straight from Open Waters to the page.
 
-// Harbor bbox -- keep in sync with pipeline/harbor.py.
-// AISStream expects [[[lat, lon], [lat, lon]], ...]  (south-west, north-east).
-const BBOX = [[[40.45, -74.28], [40.92, -73.70]]];
+const FEED = "https://nycferry.connexionz.net/rtt/public/utility/gtfsrealtime.aspx/vehicleposition";
+const CACHE_S = 10;
+const CORS = { "access-control-allow-origin": "*" };
+
+// Minimal protobuf reader: field number -> list of raw values (numbers for
+// varint/fixed32, byte arrays for nested messages and strings).
+function fields(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength), out = {};
+  let i = 0;
+  const varint = () => {
+    let r = 0, m = 1, x;
+    do { if (i >= b.length) throw new Error("truncated feed"); x = b[i++]; r += (x & 127) * m; m *= 128; } while (x & 128);
+    return r;
+  };
+  while (i < b.length) {
+    const tag = varint(), num = Math.floor(tag / 8), type = tag % 8;
+    let val;
+    if (type === 0) val = varint();
+    else if (type === 5) { val = v.getFloat32(i, true); i += 4; }
+    else if (type === 1) { val = v.getFloat64(i, true); i += 8; }
+    else if (type === 2) { const n = varint(); if (i + n > b.length) throw new Error("truncated feed"); val = b.subarray(i, i + n); i += n; }
+    else throw new Error("unexpected feed format");
+    (out[num] ||= []).push(val);
+  }
+  return out;
+}
+
+export function decode(bytes) {
+  const text = new TextDecoder(), msg = fields(bytes), head = fields(msg[1][0]), boats = [];
+  for (const e of msg[2] || []) {
+    const vp = fields(e)[4]; if (!vp) continue;
+    const f = fields(vp[0]); if (!f[2]) continue;
+    const pos = fields(f[2][0]), desc = f[8] ? fields(f[8][0]) : {};
+    const str = (x) => (x ? text.decode(x[0]) : "");
+    const lat = pos[1]?.[0], lon = pos[2]?.[0];
+    if (!(lat > 40 && lat < 41.5 && lon > -75 && lon < -73)) continue;
+    boats.push({
+      id: str(desc[1]) || str(desc[2]), hull: str(desc[2]),
+      lat: +lat.toFixed(5), lon: +lon.toFixed(5),
+      kn: pos[5] ? +(pos[5][0] * 1.94384).toFixed(1) : null,   // feed is meters per second
+      t: f[5]?.[0] || head[3]?.[0] || null,
+    });
+  }
+  return { t: head[3]?.[0] || null, boats };
+}
 
 export default {
-  async fetch(request, env) {
-    const upgrade = request.headers.get("Upgrade") || "";
-    if (upgrade.toLowerCase() !== "websocket") {
-      return new Response(
-        "NYC Harbor Traffic live relay. Connect via WebSocket.",
-        { status: 426, headers: { "content-type": "text/plain" } }
-      );
-    }
-    if (!env.AISSTREAM_KEY) {
-      return new Response("Relay not configured: missing AISSTREAM_KEY", { status: 500 });
-    }
-
-    const pair = new WebSocketPair();
-    const client = pair[0];
-    const server = pair[1];
-    server.accept();
-
-    let upstream;
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/ferries" || request.method !== "GET")
+      return new Response("NYC Ferry live positions: GET /ferries", { status: 404, headers: CORS });
+    const cache = caches.default, key = new Request(url.origin + "/ferries");
+    const hit = await cache.match(key);
+    if (hit) return hit;
     try {
-      const resp = await fetch("https://stream.aisstream.io/v0/stream", {
-        headers: { Upgrade: "websocket" },
-      });
-      upstream = resp.webSocket;
-      if (!upstream) throw new Error("no upstream webSocket");
-      upstream.accept();
+      const r = await fetch(FEED, { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error(`feed answered ${r.status}`);
+      const res = Response.json(decode(new Uint8Array(await r.arrayBuffer())),
+        { headers: { ...CORS, "cache-control": `public, max-age=${CACHE_S}` } });
+      ctx.waitUntil(cache.put(key, res.clone()));
+      return res;
     } catch (e) {
-      server.send(JSON.stringify({ type: "error", message: "upstream connect failed" }));
-      server.close(1011, "upstream");
-      return new Response(null, { status: 101, webSocket: client });
+      return Response.json({ error: `NYC Ferry feed unavailable: ${e.message}` }, { status: 502, headers: CORS });
     }
-
-    // Subscribe once upstream is ready.
-    upstream.send(JSON.stringify({
-      APIKey: env.AISSTREAM_KEY,
-      BoundingBoxes: BBOX,
-      FilterMessageTypes: ["PositionReport", "ShipStaticData"],
-    }));
-
-    const closeBoth = () => { try { upstream.close(); } catch (_) {} try { server.close(); } catch (_) {} };
-
-    // Relay upstream -> client, trimmed to the fields the frontend needs.
-    const decoder = new TextDecoder();
-    upstream.addEventListener("message", (evt) => {
-      try {
-        // AISStream delivers JSON as binary frames; decode bytes to text first.
-        const raw = typeof evt.data === "string" ? evt.data : decoder.decode(evt.data);
-        const msg = JSON.parse(raw);
-        // AISStream answers a bad subscription (e.g. an invalid key) with
-        // {"error": "..."} instead of closing, which would otherwise look exactly
-        // like an outage. Pass it on so the page and the recorder can say why.
-        if (msg.error) {
-          server.send(JSON.stringify({ type: "error", message: String(msg.error).slice(0, 200) }));
-          closeBoth();
-          return;
-        }
-        const meta = msg.MetaData || {};
-        const type = msg.MessageType;
-        if (type === "PositionReport") {
-          const r = msg.Message.PositionReport;
-          server.send(JSON.stringify({
-            type: "pos",
-            mmsi: meta.MMSI,
-            lat: r.Latitude, lon: r.Longitude,
-            cog: r.Cog, sog: r.Sog, hdg: r.TrueHeading,
-            nav: r.NavigationalStatus,
-            name: (meta.ShipName || "").trim(),
-          }));
-        } else if (type === "ShipStaticData") {
-          const s = msg.Message.ShipStaticData;
-          const dim = s.Dimension || {};
-          server.send(JSON.stringify({
-            type: "static",
-            mmsi: meta.MMSI,
-            name: (s.Name || meta.ShipName || "").trim(),
-            shipType: s.Type,
-            callsign: (s.CallSign || "").trim(),
-            imo: s.ImoNumber || null,
-            dest: (s.Destination || "").trim(),
-            draught: s.MaximumStaticDraught || null,
-            length: (dim.A || 0) + (dim.B || 0),
-            width: (dim.C || 0) + (dim.D || 0),
-          }));
-        }
-      } catch (_) { /* ignore malformed */ }
-    });
-
-    upstream.addEventListener("close", closeBoth);
-    upstream.addEventListener("error", closeBoth);
-    server.addEventListener("close", () => { try { upstream.close(); } catch (_) {} });
-
-    return new Response(null, { status: 101, webSocket: client });
   },
 };
